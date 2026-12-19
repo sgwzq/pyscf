@@ -13,9 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import itertools
-
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+
 import numpy as np
 
 from pyscf import lib
@@ -966,259 +970,166 @@ def eeccsd_matvec(eom, vector, kshift, imds=None, diag=None):
     raise NotImplementedError
 
 
-def eeccsd_matvec_singlet(eom, vector, kshift, imds=None, diag=None):
-    """Spin-restricted, k-point EOM-EE-CCSD equations for singlet excitation only.
+def _ee_blocks(w, i, j, a):
+    """Gather a plane of k-point blocks, including disk-backed integrals."""
+    if isinstance(w, np.ndarray):
+        return w[i, j, a]
+    i, j, a = np.broadcast_arrays(i, j, a)
+    out = np.empty(i.shape + w.shape[3:], dtype=w.dtype)
+    for idx in np.ndindex(i.shape):
+        out[idx] = w[i[idx], j[idx], a[idx]]
+    return out
 
-    This implementation can be checked against the spin-orbital version in
-    `eom_kccsd_ghf.eeccsd_matvec()`.
-    """
+
+def _ee_intermediates(imds):
+    """Cache the occupied and virtual exchange combinations per solve."""
+    nkpts = len(imds.t1)
+    k = np.arange(nkpts)
+    ooov = np.empty_like(imds.woOoV)
+    vovv = np.empty_like(imds.wvOvV)
+    for i in k:
+        ooov[i] = 2 * imds.woOoV[i] - imds.woOoV[:, i].swapaxes(2, 3)
+        kf = imds.kconserv[i].T
+        exchange = _ee_blocks(imds.wvOvV, i, k[:, None], kf)
+        vovv[i] = 2 * imds.wvOvV[i] - exchange.swapaxes(-1, -2)
+    return ooov, vovv
+
+
+def _ee_threads(eom, imds):
+    """Allow room for the full doubles arrays and per-worker matrix panels."""
+    nkpts, no, nv = imds.t1.shape
+    threads = min(nkpts, lib.num_threads())
+    if hasattr(os, 'sched_getaffinity'):
+        threads = min(threads, len(os.sched_getaffinity(0)))
+    if threads < 2 or getattr(imds, '_fimd', None) is not None:
+        return 1
+    memory = (eom.max_memory - lib.current_memory()[0]) * 1e6
+    free = lib.misc.available_memory()
+    if free is not None:
+        memory = min(memory, free)
+    itemsize = imds.t1.dtype.itemsize
+    memory -= 4 * itemsize * nkpts**3 * (no * nv)**2
+    panel = itemsize * nkpts**2 * max(no, nv)**4
+    return max(1, min(threads, int(memory // (8 * panel))))
+
+
+def eeccsd_matvec_singlet(eom, vector, kshift, imds=None, diag=None):
+    """Apply the singlet EOM-EE Hamiltonian in momentum-conserving blocks."""
     cput0 = (logger.process_clock(), logger.perf_counter())
     log = logger.Logger(eom.stdout, eom.verbose)
+    if imds is None:
+        imds = eom.make_imds()
+    nkpts, nocc, nvir = imds.t1.shape
+    kc = imds.kconserv
+    ks = eom.get_kconserv_ee_r1(kshift)
+    kr = eom.get_kconserv_ee_r2(kshift)
+    k = np.arange(nkpts)
+    x, y = k[:, None], k[None, :]
+    r1, r2 = vector_to_amplitudes_singlet(
+        vector, nkpts, nocc + nvir, nocc, kr)
+    cput1 = log.timer_debug1('vector_to_amplitudes_singlet', *cput0)
 
-    if imds is None: imds = eom.make_imds()
-    nocc = eom.nocc
-    nmo = eom.nmo
-    nvir = nmo - nocc
-    nkpts = eom.nkpts
-    kconserv = imds.kconserv
-    kconserv_r1 = eom.get_kconserv_ee_r1(kshift)
-    kconserv_r2 = eom.get_kconserv_ee_r2(kshift)
-    cput1 = (logger.process_clock(), logger.perf_counter())
-    r1, r2 = vector_to_amplitudes_singlet(vector, nkpts, nmo, nocc, kconserv_r2)
-    cput1 = log.timer_debug1("vector_to_amplitudes_singlet", *cput1)
+    cache = getattr(imds, '_ee_cache', None)
+    if cache is None:
+        cache = _ee_intermediates(imds)
+    ooov, vovv = cache
+    r2bar = np.empty_like(r2)
+    hr1 = np.empty_like(r1)
+    hr2 = np.empty_like(r2)
+    woo = np.empty((nkpts, nocc, nocc), dtype=r2.dtype)
+    wvv = np.empty((nkpts, nvir, nvir), dtype=r2.dtype)
 
-    # Build antisymmetrized tensors that will be used later
-    #   antisymmetrized r2   : rbar_ijab = 2 r_ijab - r_ijba
-    #   antisymmetrized woOoV: wbar_nmie = 2 W_nmie - W_nmei
-    #   antisymmetrized wvOvV: wbar_amfe = 2 W_amfe - W_amef
-    #   antisymmetrized woVvO: wbar_mbej = 2 W_mbej - W_mbje
-    r2bar = np.zeros_like(r2)
-    woOoV_bar = np.zeros_like(imds.woOoV)
-    wvOvV_bar = np.zeros_like(imds.wvOvV)
-    woVvO_bar = np.zeros_like(imds.woVvO)
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        # rbar_ijab = 2 r_ijab - r_ijba
-        #  ki - ka + kj - kb = kshift
-        kb = kconserv_r2[ki, ka, kj]
-        r2bar[ki, kj, ka] = 2. * r2[ki, kj, ka] - r2[ki, kj, kb].transpose(0,1,3,2)
-        # wbar_nmie = 2 W_nmie - W_nmei = 2 W_nmie - W_mnie
-        #  ki->kn, kj->km, ka->ki
-        wkn = ki
-        wkm = kj
-        wki = ka
-        #  kn + km - ki - ke = G
-        wke = kconserv[wkn, wki, wkm]
-        woOoV_bar[wkn, wkm, wki] = 2. * imds.woOoV[wkn, wkm, wki] - imds.woOoV[wkm, wkn, wki].transpose(1,0,2,3)
-        # wbar_amfe = 2 W_amfe - W_amef
-        #  ki->ka, kj->km, ka->kf, kb->ke
-        wka = ki
-        wkm = kj
-        wkf = ka
-        #  ka + km - kf - ke = G
-        wke = kconserv[wka, wkf, wkm]
-        wvOvV_bar[wka, wkm, wkf] = 2. * imds.wvOvV[wka, wkm, wkf] - imds.wvOvV[wka, wkm, wke].transpose(0,1,3,2)
-        # wbar_mbej = 2 W_mbej - W_mbje
-        #  ki->km, kj->kb, ka->ke
-        wkm = ki
-        wkb = kj
-        wke = ka
-        #  km + kb - ke - kj = G
-        wkj = kconserv[wkm, wke, wkb]
-        woVvO_bar[wkm, wkb, wke] = 2. * imds.woVvO[wkm, wkb, wke] - imds.woVoV[wkm, wkb, wkj].transpose(0,1,3,2)
+    def antisymmetrize(ki):
+        kb = kr[ki].T
+        r2bar[ki] = 2 * r2[ki] - r2[ki, x, kb].swapaxes(-1, -2)
 
-    Hr1 = np.zeros_like(r1)
-    for ki in range(nkpts):
-        #  ki - ka = kshift
-        ka = kconserv_r1[ki]
-        # r_ia <- - F_mi r_ma
-        #  km = ki
-        Hr1[ki] -= einsum('mi,ma->ia', imds.Foo[ki], r1[ki])
-        # r_ia <- F_ac r_ic
-        Hr1[ki] += einsum('ac,ic->ia', imds.Fvv[ka], r1[ki])
-        for km in range(nkpts):
-            # r_ia <- (2 W_amie - W_maie) r_me
-            #  km - ke = kshift
-            ke = kconserv_r1[km]
-            Hr1[ki] += 2. * einsum('maei,me->ia', imds.woVvO[km, ka, ke], r1[km])
-            Hr1[ki] -= einsum('maie,me->ia', imds.woVoV[km, ka, ki], r1[km])
+    def singles(ki):
+        ka = ks[ki]
+        h = hr1[ki]
+        h[:] = r1[ki] @ imds.Fvv[ka].T - imds.Foo[ki].T @ r1[ki]
+        w = _ee_blocks(imds.woVvO, k, ka, ks)
+        h += 2 * np.einsum('xmaei,xme->ia', w, r1)
+        h -= np.einsum('xmaie,xme->ia', imds.woVoV[:, ka, ki], r1)
+        h += np.einsum('xme,ximae->ia', imds.Fov, r2bar[ki, :, ka])
+        h += np.einsum('xyamef,xyimef->ia', vovv[ka], r2[ki])
+        h -= np.einsum('xymnie,xymnae->ia', ooov[:, :, ki], r2[:, :, ka])
 
-            # r_ia <- F_me (2 r_imae - r_miae)
-            Hr1[ki] += 2. * einsum('me,imae->ia', imds.Fov[km], r2[ki, km, ka])
-            Hr1[ki] -= einsum('me,miae->ia', imds.Fov[km], r2[km, ki, ka])
+        woo[ki] = np.einsum('xymnef,xyinef->im', imds.woOvV[ka], r2bar[ki])
+        woo[ki] += np.einsum('xnmie,xme->in', ooov[ka, :, ki], r1)
+        wvv[ki] = np.einsum('xamfe,xme->fa', vovv[ka, :, ki], r1)
+        wvv[ki] -= np.einsum('xymnef,xymnbf->eb', imds.woOvV[:, :, ki],
+                             r2bar[:, :, ka])
 
-            for ke in range(nkpts):
-                # r_ia <- (2 W_amef - W_amfe) r_imef
-                Hr1[ki] += 2. * einsum('amef,imef->ia', imds.wvOvV[ka, km, ke], r2[ki, km, ke])
-                #  ka + km - ke - kf = G
-                kf = kconserv[ka, ke, km]
-                Hr1[ki] -= einsum('amfe,imef->ia', imds.wvOvV[ka, km, kf], r2[ki, km, ke])
+    def one_body(ki):
+        # Compute one orientation only. Add P(ij)P(ab) after the ring terms.
+        kb = kr[ki].T
+        km = kc[ki, kb, x]
+        ke = kc[ki].T
+        h = hr2[ki]
+        h[:] = -np.einsum('xmj,xyimab->xyijab', imds.Foo, r2[ki])
+        h += np.einsum('xybe,xyijae->xyijab', imds.Fvv[kb], r2[ki])
+        w = _ee_blocks(imds.wvVvO, y, kb, ks[ki])
+        h += np.einsum('xyabej,ie->xyijab', w, r1[ki])
+        w = _ee_blocks(imds.woVoO, km, kb, ki)
+        h -= np.einsum('xymbij,xyma->xyijab', w, r1[km])
+        h -= np.einsum('xjm,xyimab->xyijab', woo, imds.t2[ki, ks])
+        h += np.einsum('xyeb,xyijae->xyijab', wvv[ke], imds.t2[ki])
 
-                # r_ia <- -W_mnie (2 r_mnae - r_nmae)
-                # Rename dummy index ke -> kn
-                kn = ke
-                Hr1[ki] -= 2. * np.einsum('mnie,mnae->ia', imds.woOoV[km, kn, ki], r2[km, kn, ka])
-                Hr1[ki] += np.einsum('mnie,nmae->ia', imds.woOoV[km, kn, ki], r2[kn, km, ka])
+    # Combine momentum and orbital indices into a single BLAS contraction.
+    contract = partial(np.einsum, optimize=True)
 
-    Hr2 = np.zeros_like(r2)
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        # ki + kj - ka - kb = kshift
-        kb = kconserv_r2[ki, ka, kj]
+    def ring(q):
+        # At fixed ka - ki, kb depends only on kj and ke only on km.
+        # x, y and z label ki, kj and km in the matrix products.
+        ka = kc[:, 0, q]
+        kb = kr[0, q]
+        w = _ee_blocks(imds.woVvO, x, kb[y], kb[x])
+        h = contract('xzimae,zymbej->xyijab', r2bar[x, y, ka[x]], w)
+        w = _ee_blocks(imds.woVoV, x, kb[y], y)
+        h -= contract('xzimae,zymbje->xyijab', r2[x, y, ka[x]], w)
+        hr2[x, y, ka[x]] += h
 
-        # r_ijab <= - F_mj r_imab
-        #  km = kj
-        Hr2[ki, kj, ka] -= einsum('mj,imab->ijab', imds.Foo[kj], r2[ki, kj, ka])
-        # r_ijab <= - F_mi r_jmba
-        #  km = ki
-        Hr2[ki, kj, ka] -= einsum('mi,jmba->ijab', imds.Foo[ki], r2[kj, ki, kb])
-        # r_ijab <= F_be r_ijae
-        Hr2[ki, kj, ka] += einsum('be,ijae->ijab', imds.Fvv[kb], r2[ki, kj, ka])
-        # r_ijab <= F_ae r_jibe
-        Hr2[ki, kj, ka] += einsum('ae,jibe->ijab', imds.Fvv[ka], r2[kj, ki, kb])
+    def exchange(q):
+        # The exchange term writes a different plane. Finish ring() first.
+        ka = kr[0, q]
+        w = _ee_blocks(imds.woVoV, x, ka[y], y)
+        h = contract('xzimeb,zymaje->xyijab', r2[x, y, ka[y]], w)
+        hr2[x, y, ka[y]] -= h
 
-        # r_ijab <= W_abej r_ie
-        #  ki - ke = kshift
-        ke = kconserv_r1[ki]
-        Hr2[ki, kj, ka] += einsum('abej,ie->ijab', imds.wvVvO[ka, kb, ke], r1[ki])
-        # r_ijab <= W_baei r_je
-        #  kj - ke = kshift
-        ke = kconserv_r1[kj]
-        Hr2[ki, kj, ka] += einsum('baei,je->ijab', imds.wvVvO[kb, ka, ke], r1[kj])
-        # r_ijab <= - W_mbij r_ma
-        #  km + kb - ki - kj = G
-        # => ki - kb + kj - km = G
-        km = kconserv[ki, kb, kj]
-        Hr2[ki, kj, ka] -= einsum('mbij,ma->ijab', imds.woVoO[km, kb, ki], r1[km])
-        # r_ijab <= - W_maji r_mb
-        #  km + ka - kj - ki = G
-        # => ki -ka + kj - km = G
-        km = kconserv[ki, ka, kj]
-        Hr2[ki, kj, ka] -= einsum('maji,mb->ijab', imds.woVoO[km, ka, kj], r1[km])
+    def symmetrize(ki):
+        # The antisymmetrized input is no longer needed. Reuse its storage.
+        kb = kr[ki].T
+        partner = hr2[x, ki, kb].transpose(0, 1, 3, 2, 5, 4)
+        r2bar[ki] = hr2[ki] + partner
 
-        tmp = np.zeros((nocc, nocc, nvir, nvir), dtype=r2.dtype)
-        for km in range(nkpts):
-            # r_ijab <= (2 W_mbej - W_mbje) r_imae - W_mbej r_imea
-            #  km + kb - ke - kj = G
-            ke = kconserv[km, kj, kb]
-            tmp += einsum('mbej,imae->ijab', woVvO_bar[km, kb, ke], r2[ki, km, ka])
-            tmp -= einsum('mbej,imea->ijab', imds.woVvO[km, kb, ke], r2[ki, km, ke])
-            # r_ijab <= - W_maje r_imeb
-            #  km + ka - kj - ke = G
-            ke = kconserv[km, kj, ka]
-            tmp -= einsum('maje,imeb->ijab', imds.woVoV[km, ka, kj], r2[ki, km, ke])
-        Hr2[ki, kj, ka] += tmp
-        # The following two lines can be obtained by simply transposing tmp:
-        #   r_ijab <= (2 W_maei - W_maie) r_jmbe - W_maei r_jmeb
-        #   r_ijab <= - W_mbie r_jmea
-        Hr2[kj, ki, kb] += tmp.transpose(1,0,3,2)
-        tmp = None
+    def ladder(total):
+        # Fixed ki + kj determines kj from ki, and kb from ka.
+        kj = kc[total, :, 0]
+        kb = kr[total, :, 0]
+        r = r2[k, kj]
+        w = _ee_blocks(imds.wvVvV, x, kb[x], y)
+        h = contract('xzijef,yzabef->xyijab', r, w)
+        w = _ee_blocks(imds.woOoO, x, kj[x], y)
+        h += contract('zymnab,zxmnij->xyijab', r, w)
+        r2bar[k, kj] += h
 
-        for km in range(nkpts):
-            # r_ijab <= W_abef r_ijef
-            # Rename dummy index km -> ke
-            ke = km
-            Hr2[ki, kj, ka] += einsum('abef,ijef->ijab', imds.wvVvV[ka, kb, ke], r2[ki, kj, ke])
-            # r_ijab <= W_mnij r_mnab
-            #  km + kn - ki - kj = G
-            # => ki - km + kj - kn = G
-            kn = kconserv[ki, km, kj]
-            Hr2[ki, kj, ka] += einsum('mnij,mnab->ijab', imds.woOoO[km, kn, ki], r2[km, kn, ka])
+    steps = (antisymmetrize, singles, one_body, ring, exchange,
+             symmetrize, ladder)
+    threads = _ee_threads(eom, imds)
+    if threads == 1:
+        for step in steps:
+            for ki in k:
+                step(ki)
+    else:
+        with ThreadPoolExecutor(threads, initializer=lib.num_threads,
+                                initargs=(1,)) as pool:
+            for step in steps:
+                list(pool.map(step, k))
 
-    #
-    # r_ijab <= - W_mnef t_imab (2 r_jnef - r_jnfe)
-    # r_ijab <= - W_mnef t_jmba (2 r_inef - r_infe)
-    # r_ijab <= - W_mnef t_ijae (2 r_mnbf - r_mnfb)
-    # r_ijab <= - W_mnef t_jibe (2 r_mnaf - r_mnfa)
-    #
-    # r_ijab <= - (2 W_nmie - W_nmei) t_jnba r_me
-    # r_ijab <= - (2 W_nmje - W_nmej) t_inab r_me
-    # r_ijab <= + (2 W_amfe - W_amef) t_jibf r_me
-    # r_ijab <= + (2 W_bmfe - W_bmef) t_ijaf r_me
-    #
-    # First, build intermediates M = W.r
-    #
-    wr2_oo = np.zeros((nkpts, nocc, nocc), dtype=r2.dtype)
-    wr2_vv = np.zeros((nkpts, nvir, nvir), dtype=r2.dtype)
-    wr1_oo = np.zeros_like(wr2_oo)
-    wr1_vv = np.zeros_like(wr2_vv)
-    for kj in range(nkpts):
-        # Wr2_jm = W_mnef (2 r_jnef - r_jnfe) = W_mnef rbar_jnef
-        #  km + kn - ke - kf = G
-        #  kj + kn - ke - kf = kshift
-        # => kj - km = kshift
-        km = kconserv_r1[kj]
-        # x: kn, y: ke
-        wr2_oo[kj] += einsum('xymnef,xyjnef->jm', imds.woOvV[km], r2bar[kj])
-
-        # Wr2_eb = W_mnef (2 r_mnbf - r_mnfb) = W_mnef rbar_mnbf
-        ke = kj
-        #  km + kn - ke - kf = G
-        #  km + kn - kb - kf = kshift
-        # => ke - kb = kshift
-        kb = kconserv_r1[ke]
-        # x: km, y: kn
-        wr2_vv[ke] += einsum('xymnef,xymnbf->eb', imds.woOvV[:, :, ke], r2bar[:, :, kb])
-
-        # Wr1_in = (2 W_nmie - W_nmei) r_me = wbar_nmie r_me
-        ki = kj
-        #  kn + km - ki - ke = G
-        #  km - ke = kshift
-        # => ki - kn = kshift
-        kn = kconserv_r1[ki]
-        # x: km
-        wr1_oo[ki] += einsum('xnmie,xme->in', woOoV_bar[kn, :, ki], r1)
-
-        # Wr1_fa = (2 W_amfe - W_amef) r_me = wbar_amfe r_me
-        kf = kj
-        #  ka + km - kf - ke = G
-        #  km - ke = kshift
-        # => kf - ka = kshift
-        ka = kconserv_r1[kf]
-        # x: km
-        wr1_vv[kf] += einsum('xamfe,xme->fa', wvOvV_bar[ka, :, kf], r1)
-    #
-    # Second, compute the whole contraction
-    #
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        # ki + kj - ka - kb = kshift
-        kb = kconserv_r2[ki, ka, kj]
-        # r_ijab <= - Wr2_jm t_imab
-        #  kj - km = kshift
-        km = kconserv_r1[kj]
-        Hr2[ki, kj, ka] -= einsum('jm,imab->ijab', wr2_oo[kj], imds.t2[ki, km, ka])
-        # r_ijab <= - Wr2_im t_jmba
-        #  ki - km = kshift
-        km = kconserv_r1[ki]
-        Hr2[ki, kj, ka] -= einsum('im,jmba->ijab', wr2_oo[ki], imds.t2[kj, km, kb])
-        # r_ijab <= - Wr2_eb t_ijae
-        #  ki + kj - ka - ke = G
-        ke = kconserv[ki, ka, kj]
-        Hr2[ki, kj, ka] -= einsum('eb,ijae->ijab', wr2_vv[ke], imds.t2[ki, kj, ka])
-        # r_ijab <= - Wr2_ea t_jibe
-        #  kj + ki - kb - ke = G
-        ke = kconserv[kj, kb, ki]
-        Hr2[ki, kj, ka] -= einsum('ea,jibe->ijab', wr2_vv[ke], imds.t2[kj, ki, kb])
-
-        # r_ijab <= - Wr1_in t_jnba
-        #  ki - kn = kshift
-        kn = kconserv_r1[ki]
-        Hr2[ki, kj, ka] -= einsum('in,jnba->ijab', wr1_oo[ki], imds.t2[kj, kn, kb])
-        # r_ijab <= - Wr1_jn t_inab
-        #  kj - kn = kshift
-        kn = kconserv_r1[kj]
-        Hr2[ki, kj, ka] -= einsum('jn,inab->ijab', wr1_oo[kj], imds.t2[ki, kn, ka])
-        # r_ijab <= Wr1_fa t_jibf
-        #  kj + ki - kb - kf = G
-        kf = kconserv[kj, kb, ki]
-        Hr2[ki, kj, ka] += einsum('fa,jibf->ijab', wr1_vv[kf], imds.t2[kj, ki, kb])
-        # r_ijab <= Wr1_fb t_ijaf
-        #  ki + kj - ka - kf = G
-        kf = kconserv[ki, ka, kj]
-        Hr2[ki, kj, ka] += einsum('fb,ijaf->ijab', wr1_vv[kf], imds.t2[ki, kj, ka])
-
-    cput1 = log.timer_debug1("contraction", *cput1)
-    vector = amplitudes_to_vector_singlet(Hr1, Hr2, kconserv_r2)
-    log.timer_debug1("amplitudes_to_vector_singlet", *cput1)
-    log.timer("matvec EOMEE Singlet", *cput0)
+    cput1 = log.timer_debug1('contraction', *cput1)
+    vector = amplitudes_to_vector_singlet(hr1, r2bar, kr)
+    log.timer_debug1('amplitudes_to_vector_singlet', *cput1)
+    log.timer('matvec EOMEE Singlet', *cput0)
     return vector
 
 
@@ -1279,87 +1190,42 @@ def eeccsd_diag(eom, kshift=0, imds=None):
     return vector
 
 
-def eeccsd_matvec_singlet_Hr1(eom, vector, kshift, imds=None):
-    '''A mini version of eeccsd_matvec_singlet(), in the sense that
-    only Hbar.r1 is performed.'''
-
-    if imds is None: imds = eom.make_imds()
-    nkpts = eom.nkpts
-    nocc = eom.nocc
-    nvir = eom.nmo - nocc
-    r1_size = nkpts * nocc * nvir
-    kconserv_r1 = eom.get_kconserv_ee_r1(kshift)
-
-    if len(vector) != r1_size:
-        raise ValueError(f"vector length mismatch: expected {r1_size}, "
-                         f"found {len(vector)}")
-    r1 = vector.reshape(nkpts, nocc, nvir)
-
-    Hr1 = np.zeros_like(r1)
-    for ki in range(nkpts):
-        #  ki - ka = kshift
-        ka = kconserv_r1[ki]
-        # r_ia <- - F_mi r_ma
-        #  km = ki
-        Hr1[ki] -= einsum('mi,ma->ia', imds.Foo[ki], r1[ki])
-        # r_ia <- F_ac r_ic
-        Hr1[ki] += einsum('ac,ic->ia', imds.Fvv[ka], r1[ki])
-        for km in range(nkpts):
-            # r_ia <- (2 W_amie - W_maie) r_me
-            #  km - ke = kshift
-            ke = kconserv_r1[km]
-            Hr1[ki] += 2. * einsum('maei,me->ia', imds.woVvO[km, ka, ke], r1[km])
-            Hr1[ki] -= einsum('maie,me->ia', imds.woVoV[km, ka, ki], r1[km])
-
-    return Hr1.ravel()
+def _ee_singles_matrix(eom, kshift, imds):
+    """Build the singles block directly in (ki, i, a) by (km, m, e) order."""
+    nkpts, no, nv = imds.t1.shape
+    ks = eom.get_kconserv_ee_r1(kshift)
+    h = np.empty((nkpts, no, nv, nkpts, no, nv), dtype=imds.t1.dtype)
+    eye_o, eye_v = np.eye(no), np.eye(nv)
+    for ki, ka in enumerate(ks):
+        for km, ke in enumerate(ks):
+            block = h[ki, :, :, km]
+            block[:] = 2 * imds.woVvO[km, ka, ke].transpose(3, 1, 0, 2)
+            block -= imds.woVoV[km, ka, ki].transpose(2, 1, 0, 3)
+        h[ki, :, :, ki] -= np.einsum('mi,ae->iame', imds.Foo[ki], eye_v)
+        h[ki, :, :, ki] += np.einsum('im,ae->iame', eye_o, imds.Fvv[ka])
+    size = nkpts * no * nv
+    return h.reshape(size, size)
 
 
-def eeccsd_cis_approx_slow(eom, kshift, nroots=1, imds=None, **kwargs):
-    '''Build initial R vector through diagonalization of <r1|Hbar|r1>
-
-    This method evaluates the matrix elements of Hbar in r1 space in the following way:
-    - 1st col of Hbar = matvec(r1_col1) where r1_col1 = [1, 0, 0, 0, ...]
-    - 2nd col of Hbar = matvec(r1_col2) where r1_col2 = [0, 1, 0, 0, ...]
-    - and so on
-
-    Note that such evaluation has N^3 cost, but error free (because matvec() has been proven correct).
-    '''
+def _ee_cis(eom, kshift, nroots, imds):
     cput0 = (logger.process_clock(), logger.perf_counter())
-    log = logger.Logger(eom.stdout, eom.verbose)
-
-    if imds is None: imds = eom.make_imds()
-    nkpts, nocc, nvir = imds.t1.shape
-    dtype = imds.t1.dtype
-    r1_size = nkpts * nocc * nvir
-
-    H1 = np.zeros([r1_size, r1_size], dtype=dtype)
-    for col in range(r1_size):
-        vec = np.zeros(r1_size, dtype=dtype)
-        vec[col] = 1.0
-        H1[:, col] = eeccsd_matvec_singlet_Hr1(eom, vec, kshift, imds=imds)
-
-    eigval, eigvec = np.linalg.eig(H1)
+    h = _ee_singles_matrix(eom, kshift, imds)
+    eigval, eigvec = np.linalg.eig(h)
     idx = eigval.argsort()[:nroots]
-    eigval = eigval[idx]
-    eigvec = eigvec[:, idx]
-
-    log.timer("EOMEE CIS approx", *cput0)
-
-    return eigval, eigvec
+    logger.timer(eom, 'EOMEE CIS approx', *cput0)
+    return eigval[idx], eigvec[:, idx]
 
 
 def get_init_guess_cis(eom, kshift, nroots=1, imds=None, **kwargs):
-    '''Build initial R vector through diagonalization of <r1|Hbar|r1>
-
-    Check eeccsd_cis_approx_slow() for details.
-    '''
-    if imds is None: imds = eom.make_imds()
+    """Build initial guesses from the singles block of Hbar."""
+    if imds is None:
+        imds = eom.make_imds()
     nkpts, nocc, nvir = imds.t1.shape
     dtype = imds.t1.dtype
     r1_size = nkpts * nocc * nvir
     vector_size = eom.vector_size(kshift)
 
-    eigval, eigvec = eeccsd_cis_approx_slow(eom, kshift, nroots, imds)
+    _, eigvec = _ee_cis(eom, kshift, nroots, imds)
     guess = []
     for i in range(nroots):
         g = np.zeros(int(vector_size), dtype=dtype)
@@ -1394,7 +1260,7 @@ def cis_easy(eom, nroots=1, kptlist=None, imds=None, **kwargs):
     evecs = [None]*len(kptlist)
     for k, kshift in enumerate(kptlist):
         print("\nkshift =", kshift)
-        eigval, eigvec = eeccsd_cis_approx_slow(eom, kshift, nroots, imds)
+        eigval, eigvec = _ee_cis(eom, kshift, nroots, imds)
         evals[k] = eigval
         evecs[k] = eigvec
         for i in range(nroots):
@@ -1459,13 +1325,22 @@ class EOMEESinglet(EOMEE):
         return size_r1 + size_r2
 
     def gen_matvec(self, kshift, imds=None, left=False, **kwargs):
-        if imds is None: imds = self.make_imds()
-        diag = self.get_diag(kshift, imds)
         if left:
-            # TODO allow left vectors to be computed
             raise NotImplementedError
-        else:
-            matvec = lambda xs: [self.matvec(x, kshift, imds, diag) for x in xs]
+        if imds is None:
+            imds = self.make_imds()
+        # Keep the cache local to this solve, even when callers reuse imds.
+        imds = copy.copy(imds)
+        start = logger.process_clock(), logger.perf_counter()
+        diag = self.get_diag(kshift, imds)
+        logger.timer_debug1(self, 'EOMEE diagonal', *start)
+        imds._ee_cache = _ee_intermediates(imds)
+        logger.debug(self, 'EOMEE contraction threads = %d',
+                     _ee_threads(self, imds))
+
+        def matvec(xs):
+            return [self.matvec(x, kshift, imds, diag) for x in xs]
+
         return matvec, diag
 
     def vector_to_amplitudes(self, vector, kshift=None, nkpts=None, nmo=None, nocc=None, kconserv=None):

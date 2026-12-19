@@ -268,6 +268,61 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(eea_gccsd[0][0], eea_rccsd[0][0], 8)
         self.assertAlmostEqual(eip_gccsd[0][0], eip_rccsd[0][0], 8)
 
+    def test_ee_singlet_blocks(self):
+        # A nonzero shift on three k-points distinguishes +q from -q.
+        from types import SimpleNamespace
+        from pyscf.pbc.cc import eom_kccsd_rhf as ee
+
+        k = np.arange(3)
+        kc = (k[:, None, None] - k[None, :, None] + k) % 3
+        eom = SimpleNamespace(
+            nkpts=3, nocc=2, nmo=5, kconserv=kc, verbose=0, stdout=None,
+            max_memory=4000, partition=None,
+            get_kconserv_ee_r1=lambda s: (k - s) % 3,
+            get_kconserv_ee_r2=lambda s: (kc - s) % 3)
+        imds = SimpleNamespace(kconserv=kc)
+        rng = np.random.default_rng(2)
+
+        def random(shape):
+            return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+        def tensor(indices):
+            shape = (3,) * (len(indices) - 1)
+            return random(shape + tuple(2 if i == 'o' else 3 for i in indices))
+
+        imds.t1 = tensor('ov')
+        for name in ('Foo', 'Fov', 'Fvv'):
+            setattr(imds, name, tensor(name[1:]))
+        imds.t2 = tensor('oovv')
+        for name in ('woOoO', 'woOoV', 'woOvV', 'woVoO', 'woVoV',
+                     'woVvO', 'wvOvV', 'wvVvO', 'wvVvV'):
+            setattr(imds, name, tensor(name[1:].lower()))
+
+        v = random(ee.EOMEESinglet.vector_size(eom, 1))
+        with lib.with_omp_threads(1):
+            ref = ee.eeccsd_matvec_singlet(eom, v, 1, imds)
+        # Fingerprint from the original term-by-term contraction.
+        self.assertAlmostEqual(lib.fp(ref),
+                               -1033.5320217387093 - 5656.417502132685j, 9)
+        eom.get_diag = lambda s, m: ee.eeccsd_diag(eom, s, m)
+        eom.matvec = lambda *args: ee.eeccsd_matvec_singlet(eom, *args)
+        with lib.with_omp_threads(3):
+            apply, _ = ee.EOMEESinglet.gen_matvec(eom, 1, imds)
+            result, singles = apply([v, np.r_[v[:18], np.zeros(v.size - 18)]])
+        np.testing.assert_allclose(result, ref, atol=1e-11)
+        h = ee._ee_singles_matrix(eom, 1, imds)
+        np.testing.assert_allclose(h @ v[:18], singles[:18], atol=1e-11)
+        self.assertFalse(hasattr(imds, '_ee_cache'))
+
+        with lib.H5TmpFile() as store:
+            imds._fimd = store
+            for name in ('woVvO', 'woVoV', 'woOvV'):
+                store[name] = getattr(imds, name)
+                setattr(imds, name, store[name])
+            self.assertEqual(ee._ee_threads(eom, imds), 1)
+            result = ee.eeccsd_matvec_singlet(eom, v, 1, imds)
+            np.testing.assert_allclose(result, ref, atol=1e-11)
+
     def test_n3_ee(self):
         n = 15
         cell_n3 = make_test_cell.test_cell_n3([n]*3)
